@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -10,6 +11,11 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 from PIL import Image
+
+try:
+    import comfy.model_management as comfy_model_management
+except Exception:
+    comfy_model_management = None
 
 
 _JSON_IMAGE_KEYS = {
@@ -249,18 +255,22 @@ class ThirdPartyImageGen:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "api_url": ("STRING", {"default": ""}),
-                "api_key": ("STRING", {"default": ""}),
-                "model": ("STRING", {"default": ""}),
+                "prompt": ("STRING", {"multiline": True, "default": "", "label": "提示词"}),
+                "api_url": ("STRING", {"default": "", "label": "API地址"}),
+                "api_key": ("STRING", {"default": "", "label": "API Key"}),
+                "model": ("STRING", {"default": "", "label": "模型名称"}),
                 "aspect_ratio": (
                     ["16:9", "4:3", "3:4", "9:16", "1:1", "21:9"],
+                    {"default": "16:9", "label": "比例"},
                 ),
-                "image_size": (["1k", "2k", "4k"],),
+                "image_size": (["1k", "2k", "4k"], {"default": "2k", "label": "图幅"}),
             },
             "optional": {
+                "trigger_value": ("INT", {"default": 1, "min": 0, "max": 1, "step": 1, "display": "number", "label": "触发值"}),
+                "delay_seconds": ("INT", {"default": 0, "min": 0, "max": 600, "step": 1, "display": "number", "label": "延迟秒数"}),
+                "stop_trigger": ("STRING", {"multiline": False, "default": "", "forceInput": False, "label": "停止触发"}),
                 "image": ("IMAGE",),
-                "image_base64": ("STRING", {"multiline": True, "default": ""}),
+                "image_base64": ("STRING", {"multiline": True, "default": "", "label": "Base64图片"}),
                 "request_mode": (["json", "multipart"],),
                 "image_payload_format": (["raw_base64", "data_uri"],),
                 "api_key_header": ("STRING", {"default": "Authorization"}),
@@ -276,11 +286,28 @@ class ThirdPartyImageGen:
             },
         }
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("image",)
-    FUNCTION = "run"
+    RETURN_TYPES = ("IMAGE", "STRING", "INT")
+    RETURN_NAMES = ("image", "status", "failed")
+    FUNCTION = "execute"
     CATEGORY = "API/Third Party"
     OUTPUT_NODE = True
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("NaN")
+
+    def _empty_image(self) -> torch.Tensor:
+        return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+
+    def _wrap(self, image: torch.Tensor, message: str, failed: int):
+        return {"ui": {"string": [message]}, "result": (image, message, failed)}
+
+    def _sleep_with_interrupt(self, seconds: int) -> None:
+        total = max(0, int(seconds))
+        for _ in range(total):
+            if comfy_model_management is not None and hasattr(comfy_model_management, "throw_exception_if_processing_interrupted"):
+                comfy_model_management.throw_exception_if_processing_interrupted()
+            time.sleep(1)
 
     def _build_headers(
         self,
@@ -352,7 +379,7 @@ class ThirdPartyImageGen:
         image_base64 = image_base64.strip()
         if image_base64:
             image_bytes = _text_to_image_bytes(image_base64)
-            return [(image_bytes, _strip_and_normalize_base64(image_base64))]
+            return [(image_bytes, _encode_image_text(image_bytes, image_payload_format))]
 
         return [(None, None)]
 
@@ -421,7 +448,7 @@ class ThirdPartyImageGen:
             f"Content-Type={content_type_main or 'unknown'}，返回前 500 字符: {text[:500]}"
         )
 
-    def run(
+    def execute(
         self,
         prompt: str,
         api_url: str,
@@ -429,6 +456,9 @@ class ThirdPartyImageGen:
         model: str,
         aspect_ratio: str,
         image_size: str,
+        trigger_value: int = 1,
+        delay_seconds: int = 0,
+        stop_trigger: str = "",
         image: Optional[torch.Tensor] = None,
         image_base64: str = "",
         request_mode: str = "json",
@@ -444,51 +474,75 @@ class ThirdPartyImageGen:
         extra_payload_json: str = "",
         timeout_seconds: int = 120,
     ):
+        if trigger_value == 0:
+            return self._wrap(self._empty_image(), "Bypassed (Trigger Disabled)", 0)
+
+        if stop_trigger and str(stop_trigger).strip():
+            return self._wrap(self._empty_image(), "Execution Skipped (Stop Trigger)", 0)
+
+        if delay_seconds > 0:
+            self._sleep_with_interrupt(delay_seconds)
+
         api_url = api_url.strip()
         if not api_url:
-            raise ValueError("api_url 不能为空")
+            return self._wrap(self._empty_image(), "API URL 不能为空", 1)
         if not api_url.startswith(("http://", "https://")):
-            raise ValueError("api_url 必须是 http:// 或 https:// 开头")
+            return self._wrap(self._empty_image(), "API URL 必须以 http:// 或 https:// 开头", 1)
+        if not prompt or not str(prompt).strip():
+            return self._wrap(self._empty_image(), "提示词不能为空", 1)
 
-        headers = self._build_headers(
-            api_key=api_key,
-            api_key_header=api_key_header,
-            api_key_prefix=api_key_prefix,
-            extra_headers_json=extra_headers_json,
-        )
-        payload_fields = self._build_payload_fields(
-            prompt=prompt,
-            model=model,
-            aspect_ratio=aspect_ratio,
-            image_size=image_size,
-            prompt_field_name=prompt_field_name,
-            model_field_name=model_field_name,
-            aspect_field_name=aspect_field_name,
-            size_field_name=size_field_name,
-            extra_payload_json=extra_payload_json,
-        )
-
-        source_images = self._source_images(image, image_base64, image_payload_format)
-        output_images: List[torch.Tensor] = []
-
-        for image_bytes, image_text in source_images:
-            output_images.extend(
-                self._call_once(
-                    api_url=api_url,
-                    headers=headers,
-                    payload_fields=payload_fields,
-                    image_bytes=image_bytes,
-                    image_text=image_text,
-                    request_mode=request_mode,
-                    image_field_name=image_field_name,
-                    timeout_seconds=timeout_seconds,
-                )
+        try:
+            headers = self._build_headers(
+                api_key=api_key,
+                api_key_header=api_key_header,
+                api_key_prefix=api_key_prefix,
+                extra_headers_json=extra_headers_json,
             )
+            payload_fields = self._build_payload_fields(
+                prompt=prompt,
+                model=model,
+                aspect_ratio=aspect_ratio,
+                image_size=image_size,
+                prompt_field_name=prompt_field_name,
+                model_field_name=model_field_name,
+                aspect_field_name=aspect_field_name,
+                size_field_name=size_field_name,
+                extra_payload_json=extra_payload_json,
+            )
+            source_images = self._source_images(image, image_base64, image_payload_format)
+        except Exception as exc:
+            return self._wrap(self._empty_image(), f"Config Error: {exc}", 1)
+
+        if not source_images:
+            source_images = [(None, None)]
+
+        output_images: List[torch.Tensor] = []
+        try:
+            for image_bytes, image_text in source_images:
+                output_images.extend(
+                    self._call_once(
+                        api_url=api_url,
+                        headers=headers,
+                        payload_fields=payload_fields,
+                        image_bytes=image_bytes,
+                        image_text=image_text,
+                        request_mode=request_mode,
+                        image_field_name=image_field_name,
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
+        except Exception as exc:
+            return self._wrap(self._empty_image(), f"API Error: {exc}", 1)
 
         if not output_images:
-            raise RuntimeError("没有拿到任何图片结果")
+            return self._wrap(self._empty_image(), "API 未返回可用图片", 1)
 
-        return (torch.cat(output_images, dim=0),)
+        try:
+            image_out = torch.cat(output_images, dim=0)
+        except Exception:
+            image_out = output_images[0]
+
+        return self._wrap(image_out, f"Success ({len(output_images)})", 0)
 
 
 NODE_CLASS_MAPPINGS = {

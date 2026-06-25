@@ -1,6 +1,21 @@
 # 第三方API生图 ComfyUI 节点
 
-一个纯 Python 的 ComfyUI 自定义节点，用来把提示词和可选图片发到第三方 API，拿回图片结果并输出为 `IMAGE`。
+这个节点参考了 `ComfyUI_My_Combined_Nodes` 的输入输出风格：
+
+- 节点内保留“触发/延迟/停止”类输入
+- 输出里带状态字符串
+- 出错时也返回一张占位图，避免工作流断掉
+
+但你之前要求保留的核心内容都还在：
+
+- 用户提示词
+- 可选图片输入 `IMAGE`
+- 可选 base64 图片
+- API 地址
+- API Key
+- 模型名称
+- 比例
+- 图幅
 
 ## 功能
 
@@ -10,6 +25,8 @@
 - 可配置 API 地址、API Key、模型名、比例、图幅
 - 支持 `json` 和 `multipart` 两种 POST 方式
 - 支持把返回的 base64、图片 URL、或直接图片二进制转成 ComfyUI 图片输出
+- 支持 `trigger_value`、`delay_seconds`、`stop_trigger`
+- 输出 `IMAGE + 状态 + 失败标记`
 
 ## 安装
 
@@ -34,6 +51,9 @@
 
 可选项：
 
+- `trigger_value`：0 时跳过执行
+- `delay_seconds`：执行前延迟秒数
+- `stop_trigger`：非空时直接跳过
 - `image`：从其他 ComfyUI 图片节点接入
 - `image_base64`：直接粘贴 base64 或 `data:image/...;base64,...`
 - `request_mode`：`json` 或 `multipart`
@@ -60,10 +80,15 @@
 
 ## 返回值
 
-节点输出 `IMAGE`，可以直接接 `PreviewImage` 或 `SaveImage`。
+节点输出：
+
+- `IMAGE`：生成结果
+- `STRING`：状态文本
+- `INT`：失败标记，`0` 表示成功，`1` 表示失败
 
 ## 备注
 
 - `image` 优先于 `image_base64`
 - 如果 API 返回的是图片 URL，节点会自动下载并转成图片
 - 如果 API 返回的是 JSON 里的 base64，节点也会自动识别
+- 失败时会返回一张 64x64 占位图，方便继续跑工作流
